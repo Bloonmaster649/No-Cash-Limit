@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
@@ -7,6 +8,7 @@ using BTD_Mod_Helper.Extensions;
 using Il2CppAssets.Scripts.Unity.UI_New.InGame;
 using Il2CppTMPro;
 using MelonLoader;
+using MelonLoader.Utils;
 using UnityEngine;
 
 [assembly: MelonInfo(typeof(nocashlimit.NoCashLimitMod), "No cash limit", "1.0.1", "Bloonmaster649")]
@@ -20,10 +22,13 @@ namespace nocashlimit
         public const double SafeGameCash = 1_000_000_000;
         private static double lastSeenCash = 0;
         private static bool loadedForThisMatch = false;
+        private static bool playerSpentThisMatch = false;
         private static BigInteger lastSavedWallet = -1;
+        private static string? lastSavePath = null;
+        private static float nextSaveTime = 0f;
         private static readonly List<TMP_Text> cashBoxes = new List<TMP_Text>();
         private static readonly string[] Suffixes = BuildSuffixList();
-        private static readonly string SaveFolder = Path.Combine("Mods", "NoCashLimitSaves");
+        private static readonly string SaveFolder = Path.Combine(MelonEnvironment.ModsDirectory, "NoCashLimitSaves");
 
         private static string[] BuildSuffixList()
         {
@@ -48,36 +53,104 @@ namespace nocashlimit
             return list.ToArray();
         }
 
-        private static string GetSaveFilePath()
+        public override void OnApplicationStart()
         {
-            string mapName = InGame.instance?.bridge?.GetMapName() ?? "default";
+            MelonLogger.Msg($"[No cash limit] SaveFolder = {SaveFolder}");
+        }
+
+        private static string? GetReadyMapName()
+        {
+            string? mapName = InGame.instance?.bridge?.GetMapName();
+            if (string.IsNullOrWhiteSpace(mapName))
+            {
+                return null;
+            }
+
             foreach (char bad in Path.GetInvalidFileNameChars())
             {
                 mapName = mapName.Replace(bad, '_');
             }
 
-            return Path.Combine(SaveFolder, mapName + ".txt");
+            return mapName;
         }
 
-        private static void SaveWallet()
+        private static string? GetSaveFilePath()
         {
-            if (SideWallet == lastSavedWallet)
+            string? mapName = GetReadyMapName();
+            if (mapName != null)
+            {
+                lastSavePath = Path.Combine(SaveFolder, mapName + ".txt");
+            }
+
+            return lastSavePath;
+        }
+
+        private static void SaveWallet(bool force = false)
+        {
+            if (!loadedForThisMatch || SideWallet == lastSavedWallet)
             {
                 return;
             }
 
-            Directory.CreateDirectory(SaveFolder);
-            File.WriteAllText(GetSaveFilePath(), SideWallet.ToString());
-            lastSavedWallet = SideWallet;
+            bool labelChanged = lastSavedWallet < 0 || FormatShortCash(SideWallet) != FormatShortCash(lastSavedWallet);
+            if (!force && !labelChanged && Time.realtimeSinceStartup < nextSaveTime)
+            {
+                return;
+            }
+
+            string? path = GetSaveFilePath();
+            if (path == null)
+            {
+                return;
+            }
+
+            try
+            {
+                if (!playerSpentThisMatch && File.Exists(path)
+                    && BigInteger.TryParse(File.ReadAllText(path).Trim(), out BigInteger diskValue)
+                    && diskValue > SideWallet)
+                {
+                    SideWallet = diskValue;
+                    lastSavedWallet = diskValue;
+                    MelonLogger.Msg($"[PROTECTED] Kept larger save {FormatShortCash(diskValue)} <- {path}");
+                    return;
+                }
+
+                Directory.CreateDirectory(SaveFolder);
+                File.WriteAllText(path, SideWallet.ToString());
+                lastSavedWallet = SideWallet;
+                nextSaveTime = Time.realtimeSinceStartup + 1f;
+                MelonLogger.Msg($"[SAVED OK] {FormatShortCash(SideWallet)} -> {path}");
+            }
+            catch (Exception ex)
+            {
+                MelonLogger.Error($"[SAVE FAILED] {ex.Message}");
+            }
         }
 
-        public override void OnMatchStart()
+        public override void OnMatchEnd()
         {
+            if (SideWallet >= new BigInteger(SafeGameCash))
+            {
+                SaveWallet(true);
+            }
+
             SideWallet = 0;
             lastSeenCash = 0;
             loadedForThisMatch = false;
+            playerSpentThisMatch = false;
             lastSavedWallet = -1;
+            lastSavePath = null;
+            nextSaveTime = 0f;
             cashBoxes.Clear();
+        }
+
+        public override void OnApplicationQuit()
+        {
+            if (SideWallet >= new BigInteger(SafeGameCash))
+            {
+                SaveWallet(true);
+            }
         }
 
         public static string FormatShortCash(BigInteger amount)
@@ -117,7 +190,7 @@ namespace nocashlimit
         private static void FindAllCashBoxes()
         {
             cashBoxes.Clear();
-            foreach (TMP_Text box in Object.FindObjectsOfType<TMP_Text>())
+            foreach (TMP_Text box in UnityEngine.Object.FindObjectsOfType<TMP_Text>())
             {
                 if (box == null || !box.gameObject.activeInHierarchy || string.IsNullOrEmpty(box.text))
                 {
@@ -163,7 +236,7 @@ namespace nocashlimit
 
         public override void OnUpdate()
         {
-            if (InGame.instance == null)
+            if (InGame.instance == null || InGame.instance.bridge == null || InGame.instance.bridge.simulation == null)
             {
                 cashBoxes.Clear();
                 return;
@@ -171,26 +244,36 @@ namespace nocashlimit
 
             double currentCash = InGame.instance.GetCash();
 
-            if (!loadedForThisMatch && currentCash > 0)
+            if (!loadedForThisMatch)
             {
-                loadedForThisMatch = true;
-                string path = GetSaveFilePath();
+                string? path = GetSaveFilePath();
+                if (path == null || currentCash <= 0)
+                {
+                    return;
+                }
 
-                if (currentCash >= SafeGameCash && File.Exists(path))
+                loadedForThisMatch = true;
+                bool exists = File.Exists(path);
+                MelonLogger.Msg($"[ENTER] currentCash={currentCash}, exists={exists}, path={path}");
+
+                if (currentCash >= 900_000_000 && exists)
                 {
                     if (BigInteger.TryParse(File.ReadAllText(path).Trim(), out BigInteger saved))
                     {
                         SideWallet = saved;
-                        lastSeenCash = currentCash;
+                        InGame.instance.SetCash(SafeGameCash);
+                        lastSeenCash = SafeGameCash;
                         lastSavedWallet = saved;
+                        MelonLogger.Msg($"[LOADED OK] {FormatShortCash(SideWallet)} <- {path}");
                         PaintCashLabel();
                         return;
                     }
                 }
-                else if (File.Exists(path))
-                {
-                    File.Delete(path);
-                }
+            }
+
+            if (lastSeenCash >= SafeGameCash && currentCash < 100_000)
+            {
+                return;
             }
 
             double change = currentCash - lastSeenCash;
@@ -201,8 +284,14 @@ namespace nocashlimit
             }
             else if (change < 0)
             {
+                if (change <= -100_000_000)
+                {
+                    return;
+                }
+
                 BigInteger spent = new BigInteger(-change);
                 SideWallet = SideWallet >= spent ? SideWallet - spent : 0;
+                playerSpentThisMatch = true;
             }
 
             if (SideWallet >= new BigInteger(SafeGameCash))
@@ -221,7 +310,7 @@ namespace nocashlimit
 
         public override void OnLateUpdate()
         {
-            if (InGame.instance != null)
+            if (InGame.instance != null && InGame.instance.bridge != null)
             {
                 PaintCashLabel();
             }
